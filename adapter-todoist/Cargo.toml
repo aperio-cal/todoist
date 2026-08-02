@@ -1,5 +1,5 @@
 [package]
-name = "cal-adapter-todoist"
+name = "adapter-todoist"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

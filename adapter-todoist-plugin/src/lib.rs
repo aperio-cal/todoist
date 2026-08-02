@@ -15,7 +15,7 @@
 
 use std::os::raw::{c_char, c_void};
 
-use cal_adapter_todoist::TodoistAdapter;
+use adapter_todoist::TodoistAdapter;
 use cal_core::adapter::{Capability, Credentials as CalCredentials};
 use cal_core::types::{MemberRight, NewTask};
 use cal_core::TasksFeature;

@@ -1,5 +1,5 @@
 [package]
-name = "cal-adapter-todoist-plugin"
+name = "adapter-todoist-plugin"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,7 +13,7 @@ crate-type = ["rlib"]
 
 [dependencies]
 plugin-sdk.workspace = true
-cal-adapter-todoist = { path = "../cal-adapter-todoist" }
+adapter-todoist = { path = "../adapter-todoist" }
 cal-core.workspace = true
 
 serde.workspace = true
