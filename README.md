@@ -31,7 +31,7 @@ cargo test --config 'patch."https://github.com/aperio-cal/aperio".cal-core.path=
 An app names the plugin with a tag of this repository and links it in:
 
 ```toml
-adapter-todoist-plugin = { git = "https://github.com/aperio-cal/todoist", tag = "v0.3.1" }
+adapter-todoist-plugin = { git = "https://github.com/aperio-cal/todoist", tag = "v0.3.2" }
 ```
 
 ```rust

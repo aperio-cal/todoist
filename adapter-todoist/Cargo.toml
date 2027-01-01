@@ -6,19 +6,19 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Aperio Todoist adapter — tasks-only REST API v2 client."
+description = "Aperio Todoist adapter: tasks through Todoist's API v1."
 
 [dependencies]
 async-trait.workspace = true
-cal-core.workspace = true
+cal-core = { workspace = true, features = ["zones"] }
 chrono.workspace = true
+ical-mapping.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json = "1"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 tracing.workspace = true
-url = "2"
 uuid = { workspace = true }
 
 [dev-dependencies]

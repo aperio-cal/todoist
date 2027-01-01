@@ -9,9 +9,8 @@
 //! { "token": "…" }
 //! ```
 //!
-//! Todoist auth is a long-lived API token; the OAuth dance
-//! (when used) stays host-side + the host threads the token in
-//! via `config_json` per ABI v2's `open_instance` hook.
+//! The token is the account's personal API token, which the host keeps in
+//! the keychain and hands in here.
 
 /// This plugin's manifest, embedded from the crate's own directory.
 ///
@@ -239,9 +238,13 @@ unsafe extern "C" fn ffi_delete_section(
 
 // ── Collaboration (DESIGN §9.7) ────────────────────────────
 //
-// Todoist's REST v2 exposes only the read side: the project's
-// collaborators (the assignee pool). `current_user` + membership
-// add/remove need the Sync API and stay null in this vtable.
+unsafe extern "C" fn ffi_current_user(
+    h: *mut c_void,
+    _a: *const u8,
+    _l: usize,
+) -> PluginCallResult {
+    dispatch(h, |p| async move { p.current_user().await })
+}
 
 unsafe extern "C" fn ffi_list_task_list_members(
     h: *mut c_void,
@@ -325,6 +328,7 @@ pub static TASKS_VTABLE: TasksVtable = TasksVtable {
     list_sections: Some(ffi_list_sections),
     create_task_list: Some(ffi_create_task_list),
     delete_task_list: Some(ffi_delete_task_list),
+    current_user: Some(ffi_current_user),
     list_task_list_members: Some(ffi_list_task_list_members),
     list_task_list_shares: Some(ffi_list_task_list_shares),
     add_task_list_member: Some(ffi_add_task_list_member),

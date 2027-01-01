@@ -1,164 +1,143 @@
-//! Todoist REST API v2 client — `https://api.todoist.com/rest/v2/...`.
+//! Client of Todoist's API v1, `https://api.todoist.com/api/v1`.
 //!
-//! Auth is a Bearer token the user mints in Todoist's UI under
-//! Settings → Integrations → Developer. No OAuth dance is needed
-//! for personal accounts; the token is long-lived until the user
-//! revokes it.
-//!
-//! Todoist v2 is a hosted SaaS API — unlike Vikunja or CalDAV
-//! there's no server URL to configure. The base URL is hard-coded
-//! and a test override sits inside this module for the mockito
-//! suite.
+//! Todoist is hosted in one place, so there is no address to set up: the
+//! account is its API token, which the user finds in Todoist's settings under
+//! Integrations → Developer and which stands until it is revoked. It goes
+//! along with every request (`Authorization: Bearer …`).
 
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
-use reqwest::{Method, Response};
-use serde::Serialize;
+use std::collections::HashSet;
+
+use reqwest::header::{HeaderValue, AUTHORIZATION};
+use reqwest::{Method, RequestBuilder, Response};
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use serde_json::Value;
 use tracing::debug;
 
 use crate::error::{TodoistError, TodoistResult};
 
-/// Hard-coded production base URL. Tests override via
-/// [`TodoistClient::with_base_url_for_tests`].
-const PRODUCTION_BASE_URL: &str = "https://api.todoist.com/rest/v2";
+/// Where Todoist is. Tests put a server of their own there
+/// ([`TodoistClient::at`]).
+const BASE_URL: &str = "https://api.todoist.com/api/v1";
 
-/// Todoist Sync API v9 base. Project sharing (`share_project` /
-/// `delete_collaborator`) + collaborator-state reads live here — REST v2
-/// has no membership surface. The `/sync` endpoint is appended per call.
-const PRODUCTION_SYNC_URL: &str = "https://api.todoist.com/sync/v9";
+/// The most rows a page of a list may have.
+const PAGE: &str = "200";
 
-/// Shared transport state.
 #[derive(Debug, Clone)]
 pub struct TodoistClient {
     base_url: String,
-    sync_base_url: String,
     token: String,
     http: reqwest::Client,
 }
 
 impl TodoistClient {
-    /// Build a client with the production base URLs.
     pub fn new(token: String, http: reqwest::Client) -> Self {
+        Self::at(BASE_URL, token, http)
+    }
+
+    /// A client of the server at `base_url`.
+    pub(crate) fn at(base_url: &str, token: String, http: reqwest::Client) -> Self {
         Self {
-            base_url: PRODUCTION_BASE_URL.to_string(),
-            sync_base_url: PRODUCTION_SYNC_URL.to_string(),
+            base_url: base_url.to_owned(),
             token,
             http,
         }
     }
 
-    /// Test-only constructor that injects an alternative base URL.
-    /// Used by the mockito-driven tests to point requests at a
-    /// stand-in HTTP server. Stays `#[doc(hidden)]` so production
-    /// callers don't accidentally take a dependency on it. The same
-    /// stand-in serves both the REST paths (`/projects`, `/tasks`, …)
-    /// and the Sync endpoint (`/sync`).
-    #[doc(hidden)]
-    pub fn with_base_url_for_tests(token: String, http: reqwest::Client, base_url: String) -> Self {
-        Self {
-            sync_base_url: base_url.clone(),
-            base_url,
-            token,
-            http,
-        }
-    }
-
-    pub fn base_url(&self) -> &str {
-        &self.base_url
-    }
-
-    fn auth_headers(&self) -> TodoistResult<HeaderMap> {
-        let mut headers = HeaderMap::new();
-        let value = format!("Bearer {}", self.token);
-        headers.insert(
-            AUTHORIZATION,
-            HeaderValue::from_str(&value)
-                .map_err(|e| TodoistError::Config(format!("auth header: {e}")))?,
-        );
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        Ok(headers)
-    }
-
-    pub async fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> TodoistResult<T> {
-        let response = self.send(Method::GET, path, Option::<&()>::None).await?;
-        decode_json(response).await
-    }
-
-    pub async fn post_json<B: Serialize, T: serde::de::DeserializeOwned>(
+    pub async fn get_json<T: DeserializeOwned>(
         &self,
         path: &str,
-        body: &B,
+        query: &[(&str, &str)],
     ) -> TodoistResult<T> {
-        let response = self.send(Method::POST, path, Some(body)).await?;
-        decode_json(response).await
+        let request = self.request(Method::GET, path)?.query(query);
+        decode_json(request.send().await?).await
     }
 
-    /// `POST` without a meaningful response body — used by
-    /// `/tasks/{id}/close` and `/reopen`, which return `204 No
-    /// Content` on success. Anything 2xx counts; the body (if any)
-    /// is discarded.
-    pub async fn post_empty(&self, path: &str) -> TodoistResult<()> {
-        let response = self.send::<()>(Method::POST, path, None).await?;
-        if response.status().is_success() {
-            return Ok(());
-        }
-        Err(failure(response).await)
-    }
-
-    /// `POST {sync}/sync` — the Todoist Sync API v9. Takes form-encoded
-    /// params (`sync_token`, `resource_types`, `commands`) and Bearer
-    /// auth. Used for project sharing + collaborator-state reads that
-    /// REST v2 doesn't expose.
-    ///
-    /// The Sync API replies `200` even when an individual command fails —
-    /// the per-command outcome lives in the response's `sync_status`, so
-    /// callers decode the body and inspect it themselves. We deliberately
-    /// build the request fresh here rather than via `Self::auth_headers`
-    /// so `reqwest`'s `.form()` can set the `x-www-form-urlencoded`
-    /// content type instead of the JSON one the REST helpers use.
-    pub async fn sync_form<T: serde::de::DeserializeOwned>(
+    /// Every row of a list, which Todoist hands out in pages. One that moved to a later page
+    /// meanwhile comes twice and counts once.
+    pub async fn get_all<T: DeserializeOwned>(
         &self,
-        params: &[(&str, String)],
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> TodoistResult<Vec<T>> {
+        #[derive(Deserialize)]
+        struct Page {
+            /// The completed tasks are called `items`, every other row is in `results`.
+            #[serde(alias = "items")]
+            results: Vec<Value>,
+            #[serde(default)]
+            next_cursor: Option<String>,
+        }
+        let (mut rows, mut ids) = (Vec::new(), HashSet::new());
+        let (mut cursor, mut cursors) = (None::<String>, HashSet::new());
+        loop {
+            let mut asked = query.to_vec();
+            asked.push(("limit", PAGE));
+            asked.extend(cursor.as_deref().map(|it| ("cursor", it)));
+            let page: Page = self.get_json(path, &asked).await?;
+            for row in page.results {
+                let is_new = row["id"]
+                    .as_str()
+                    .is_none_or(|id| ids.insert(id.to_owned()));
+                if is_new {
+                    rows.push(serde_json::from_value(row)?);
+                }
+            }
+            let Some(next) = page.next_cursor.filter(|it| !it.is_empty()) else {
+                return Ok(rows);
+            };
+            if !cursors.insert(next.clone()) {
+                return Err(TodoistError::Protocol("a list that does not end".into()));
+            }
+            cursor = Some(next);
+        }
+    }
+
+    pub async fn post_json<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &Value,
     ) -> TodoistResult<T> {
-        let url = format!("{}/sync", self.sync_base_url);
-        debug!(%url, "todoist sync request");
-        let auth = format!("Bearer {}", self.token);
-        let header = HeaderValue::from_str(&auth)
-            .map_err(|e| TodoistError::Config(format!("auth header: {e}")))?;
-        let response = self
-            .http
-            .post(&url)
-            .header(AUTHORIZATION, header)
-            .form(params)
-            .send()
-            .await?;
-        decode_json(response).await
+        let request = self.request(Method::POST, path)?.json(body);
+        decode_json(request.send().await?).await
+    }
+
+    /// `POST /sync`, which takes a form: what to read, or the commands to carry out
+    /// (`crate::commands`).
+    pub async fn sync<T: DeserializeOwned>(&self, form: &[(&str, &str)]) -> TodoistResult<T> {
+        let request = self.request(Method::POST, "/sync")?.form(form);
+        decode_json(request.send().await?).await
     }
 
     pub async fn delete(&self, path: &str) -> TodoistResult<()> {
-        let response = self.send(Method::DELETE, path, Option::<&()>::None).await?;
+        let response = self.request(Method::DELETE, path)?.send().await?;
         if response.status().is_success() {
             return Ok(());
         }
         Err(failure(response).await)
     }
 
-    async fn send<B: Serialize>(
-        &self,
-        method: Method,
-        path: &str,
-        body: Option<&B>,
-    ) -> TodoistResult<Response> {
-        let url = format!("{}{}", self.base_url, path);
-        debug!(?method, %url, "todoist request");
-        let mut builder = self
-            .http
-            .request(method, &url)
-            .headers(self.auth_headers()?);
-        if let Some(b) = body {
-            builder = builder.json(b);
-        }
-        Ok(builder.send().await?)
+    fn request(&self, method: Method, path: &str) -> TodoistResult<RequestBuilder> {
+        // What comes behind it names a row.
+        let of = path.split('/').nth(1);
+        debug!(?method, of, "todoist request");
+        let mut token = HeaderValue::from_str(&format!("Bearer {}", self.token))
+            .map_err(|e| TodoistError::Config(format!("auth header: {e}")))?;
+        token.set_sensitive(true);
+        let url = format!("{}{path}", self.base_url);
+        Ok(self.http.request(method, url).header(AUTHORIZATION, token))
     }
+}
+
+/// `id` as a part of a path. Todoist's ids are letters and digits; anything else would name
+/// another path.
+pub(crate) fn in_path(id: &str) -> String {
+    id.bytes()
+        .map(|it| match it {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' => char::from(it).to_string(),
+            _ => format!("%{it:02X}"),
+        })
+        .collect()
 }
 
 /// The error a failed answer stands for: a 429 is busy, with the longer of
@@ -169,7 +148,7 @@ impl TodoistClient {
 ///
 /// A 429 is logged at info with what it named: the sentences never say how
 /// long (decision 278), the log does.
-pub(crate) async fn failure(response: Response) -> TodoistError {
+async fn failure(response: Response) -> TodoistError {
     let status = response.status();
     let header = response
         .headers()
@@ -186,7 +165,8 @@ pub(crate) async fn failure(response: Response) -> TodoistError {
     let named = header
         .as_deref()
         .and_then(|v| cal_core::retry_after(v, chrono::Utc::now()));
-    let retry_after = named.max(body_wait(&text));
+    let body = serde_json::from_str(&text).unwrap_or_default();
+    let retry_after = named.max(body_wait(&body));
     tracing::info!(
         retry_after_header = header.as_deref(),
         ?retry_after,
@@ -199,31 +179,18 @@ pub(crate) async fn failure(response: Response) -> TodoistError {
 /// a fraction allowed (the core keeps it in whole seconds, rounded up).
 /// `None` for a body that names none — plain text, zero, a negative number,
 /// anything but a number, or more seconds than a wait holds.
-fn body_wait(text: &str) -> Option<std::time::Duration> {
-    let secs = serde_json::from_str::<serde_json::Value>(text)
-        .ok()?
-        .get("error_extra")?
-        .get("retry_after")?
-        .as_f64()?;
+pub(crate) fn body_wait(body: &Value) -> Option<std::time::Duration> {
+    let secs = body["error_extra"]["retry_after"].as_f64()?;
     std::time::Duration::try_from_secs_f64(secs)
         .ok()
         .filter(|wait| !wait.is_zero())
 }
 
-/// Decode a 2xx JSON body or surface a non-2xx through [`failure`]:
-/// `TodoistError::Busy` with its wait for a 429, else `TodoistError::Http`.
-pub(crate) async fn decode_json<T: serde::de::DeserializeOwned>(
-    response: Response,
-) -> TodoistResult<T> {
-    let status = response.status();
-    if status.is_success() {
-        let text = response.text().await?;
-        return serde_json::from_str(&text).map_err(|e| {
-            TodoistError::Protocol(format!(
-                "json decode failed: {e} — body started with: {}",
-                text.chars().take(120).collect::<String>(),
-            ))
-        });
+/// The JSON of a 2xx answer, or the error another one stands for ([`failure`]). What cannot be
+/// read is not quoted: it may be somebody's, and `/user` names the token.
+async fn decode_json<T: DeserializeOwned>(response: Response) -> TodoistResult<T> {
+    if response.status().is_success() {
+        return Ok(serde_json::from_str(&response.text().await?)?);
     }
     Err(failure(response).await)
 }

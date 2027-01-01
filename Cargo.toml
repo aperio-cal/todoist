@@ -3,7 +3,7 @@ resolver = "2"
 members = ["adapter-todoist", "adapter-todoist-plugin"]
 
 [workspace.package]
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 rust-version = "1.90"
 authors = ["Aperio Contributors"]
@@ -15,6 +15,7 @@ repository = "https://github.com/aperio-cal/todoist"
 # (`[patch]` in the app's Cargo.toml), so they are the core of this repository's tests alone.
 adapter-checks = { git = "https://github.com/aperio-cal/aperio", branch = "main" }
 cal-core = { git = "https://github.com/aperio-cal/aperio", branch = "main" }
+ical-mapping = { git = "https://github.com/aperio-cal/aperio", branch = "main" }
 plugin-sdk = { git = "https://github.com/aperio-cal/aperio", branch = "main" }
 
 async-trait = "0.1"
