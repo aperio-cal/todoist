@@ -1,24 +1,21 @@
 //! Todoist tasks adapter.
 //!
-//! Todoist is a hosted SaaS task manager with a REST API. The
-//! adapter serves only tasks and authenticates with
-//! a personal API token the user mints in Todoist's UI under
-//! Settings → Integrations → Developer. No OAuth dance: Todoist's
-//! personal tokens are long-lived until revoked, exactly the shape
-//! the keychain's `SecretSlot::ApiToken` was reserved for.
+//! Todoist is hosted in one place, and an account of it is a personal API token the user finds
+//! in Todoist's settings under Integrations → Developer. It stands until it is revoked, so there
+//! is no sign-in and no address to set up. Everything goes through Todoist's API v1: what is
+//! read and the projects' own changes through its REST paths, and the changes of tasks and
+//! shares as commands of `/sync` ([`commands`]), several with one request.
 //!
-//! Unlike Vikunja (self-hosted, server URL is user-supplied), the
-//! Todoist API base URL is fixed (`https://api.todoist.com/rest/v2`)
-//! — the plugin's config carries no URL, only the API token.
-//!
-//! See `tasks.rs` for the mapping decisions (status via `/close` +
-//! `/reopen`, priority inversion, due / deadline fields, named
-//! colours, sections and moves through the Sync API) and the fields that
-//! Todoist does not get (reminders, labels).
+//! What Aperio and Todoist say differently stands at [`tasks`] and [`lists`].
 
 pub mod api;
+pub mod commands;
 pub mod error;
+pub mod lists;
 pub mod tasks;
+
+#[cfg(test)]
+mod fake;
 
 use std::time::Duration;
 
@@ -31,7 +28,6 @@ use cal_core::{
 pub use api::TodoistClient;
 pub use error::{TodoistError, TodoistResult};
 
-#[derive(Debug)]
 pub struct TodoistAdapter {
     client: TodoistClient,
 }
@@ -54,7 +50,7 @@ impl TodoistAdapter {
 #[async_trait]
 impl TasksFeature for TodoistAdapter {
     async fn list_task_lists(&self) -> CoreResult<Vec<TaskList>> {
-        tasks::list_task_lists(&self.client)
+        lists::list_task_lists(&self.client)
             .await
             .map_err(to_core_error)
     }
@@ -66,48 +62,48 @@ impl TasksFeature for TodoistAdapter {
     }
 
     async fn list_sections(&self, list_id: &str) -> CoreResult<Vec<Section>> {
-        tasks::list_sections(&self.client, list_id)
+        lists::list_sections(&self.client, list_id)
             .await
             .map_err(to_core_error)
     }
 
-    /// The project's collaborators — the assignee pool for the picker.
-    /// `current_user` stays trait-defaulted (`None`): Todoist's REST v2
-    /// has no `/user` endpoint, so "assigned to me" highlighting is a
-    /// Sync-API follow-up (DESIGN §9.7).
+    /// The project's collaborators: who a task of it can be assigned to.
     async fn list_task_list_members(&self, list_id: &str) -> CoreResult<Vec<TaskUser>> {
-        tasks::list_task_list_members(&self.client, list_id)
+        lists::list_task_list_members(&self.client, list_id)
             .await
             .map_err(to_core_error)
     }
 
-    /// Project shares incl. pending invites (Sync API). `search_users`
-    /// and `set_task_list_member_right` stay trait-defaulted: Todoist
-    /// has no user directory (members are invited by raw email) and no
-    /// per-share roles.
+    /// Whose account this is: the one "assigned to me" means (DESIGN §9.7).
+    async fn current_user(&self) -> CoreResult<Option<TaskUser>> {
+        let me = lists::current_user(&self.client).await;
+        me.map(Some).map_err(to_core_error)
+    }
+
+    /// Who shares a project, and who is invited. There is no searching for
+    /// people (they are invited by mail address) and no right to set.
     async fn list_task_list_shares(&self, list_id: &str) -> CoreResult<Vec<TaskListShare>> {
-        tasks::list_task_list_shares(&self.client, list_id)
+        lists::list_task_list_shares(&self.client, list_id)
             .await
             .map_err(to_core_error)
     }
 
-    /// Invite a member by email (Sync `share_project`). `right` is
-    /// ignored — Todoist has no roles.
+    /// Invites somebody by mail address. Todoist gives no rights to choose
+    /// from, so there is none to say.
     async fn add_task_list_member(
         &self,
         list_id: &str,
         member_ref: &str,
         _right: Option<MemberRight>,
     ) -> CoreResult<()> {
-        tasks::add_task_list_member(&self.client, list_id, member_ref)
+        lists::add_task_list_member(&self.client, list_id, member_ref)
             .await
             .map_err(to_write_error)
     }
 
-    /// Revoke a member / cancel a pending invite (Sync
-    /// `delete_collaborator`). `member_ref` is the member's email.
+    /// Takes a share or an invitation back. `member_ref` is the mail address.
     async fn remove_task_list_member(&self, list_id: &str, member_ref: &str) -> CoreResult<()> {
-        tasks::remove_task_list_member(&self.client, list_id, member_ref)
+        lists::remove_task_list_member(&self.client, list_id, member_ref)
             .await
             .map_err(to_write_error)
     }
@@ -131,25 +127,25 @@ impl TasksFeature for TodoistAdapter {
     }
 
     async fn rename_task_list(&self, list_id: &str, new_name: &str) -> CoreResult<()> {
-        tasks::rename_task_list(&self.client, list_id, new_name)
+        lists::rename_task_list(&self.client, list_id, new_name)
             .await
             .map_err(to_write_error)
     }
 
     async fn create_task_list(&self, name: &str, parent_id: Option<&str>) -> CoreResult<TaskList> {
-        tasks::create_task_list(&self.client, name, parent_id)
+        lists::create_task_list(&self.client, name, parent_id)
             .await
             .map_err(to_write_error)
     }
 
     async fn delete_task_list(&self, list_id: &str) -> CoreResult<()> {
-        tasks::delete_task_list(&self.client, list_id)
+        lists::delete_task_list(&self.client, list_id)
             .await
             .map_err(to_write_error)
     }
 
     async fn create_section(&self, list_id: &str, name: &str) -> CoreResult<Section> {
-        tasks::create_section(&self.client, list_id, name)
+        lists::create_section(&self.client, list_id, name)
             .await
             .map_err(to_write_error)
     }
@@ -160,13 +156,13 @@ impl TasksFeature for TodoistAdapter {
         section_id: &str,
         new_name: &str,
     ) -> CoreResult<Section> {
-        tasks::update_section(&self.client, list_id, section_id, new_name)
+        lists::update_section(&self.client, list_id, section_id, new_name)
             .await
             .map_err(to_write_error)
     }
 
     async fn delete_section(&self, _list_id: &str, section_id: &str) -> CoreResult<()> {
-        tasks::delete_section(&self.client, section_id)
+        lists::delete_section(&self.client, section_id)
             .await
             .map_err(to_write_error)
     }
@@ -204,6 +200,7 @@ pub(crate) fn to_core_error(err: TodoistError) -> CoreError {
         Unreached(m) => CoreError::unreached(m),
         // A later step failed after an earlier one landed (decision 277):
         // never a refusal, by the core's rule.
+        Outdated => CoreError::Conflict("the task was changed in Todoist since".into()),
         PartlySaved { step, cause } => {
             tracing::debug!(step, %cause, "todoist saved the change in part");
             to_write_error(*cause).after_landed(step)

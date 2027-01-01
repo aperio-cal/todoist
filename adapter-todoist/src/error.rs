@@ -1,17 +1,12 @@
 //! Todoist-adapter errors.
 //!
-//! Same shape the Vikunja adapter uses — a crate-local enum mapped
-//! at the trait boundary. Todoist's REST surface has no special
-//! transport quirks (no SOAP fault, no OAuth-CSRF), so the variant
-//! list stays tight: network, never sent, HTTP, busy (a 429), protocol,
-//! config, and partly saved.
-//!
-//! Todoist's error envelope is `{ "error_tag": "...", "error":
-//! "...", "http_code": <int>, "error_code": <int>, "error_extra": {...} }`.
-//! We surface `error_tag` / `error` verbatim in `Http.message` — the
-//! command mapper inspects the status (401 / 404 / …) and routes the
-//! error. The one part read apart is a 429's wait, `error_extra.
-//! retry_after`, kept in [`TodoistError::Busy`].
+//! An error of Todoist's own is a JSON object: `{ "error_tag": "...",
+//! "error": "...", "http_code": <int>, "error_code": <int>,
+//! "error_extra": {...} }`, as the answer to a request or as what became of
+//! one command (`crate::commands`). Its status decides what it is to the
+//! core (`crate::to_core_error`), and its text goes along. The one part read
+//! apart is a 429's wait, `error_extra.retry_after`, kept in
+//! [`TodoistError::Busy`].
 
 use thiserror::Error;
 
@@ -38,6 +33,11 @@ pub enum TodoistError {
         retry_after: Option<std::time::Duration>,
     },
 
+    /// Todoist holds another version of the task by now than the one a save
+    /// was made from. Nothing was sent.
+    #[error("the task was changed since it was read")]
+    Outdated,
+
     #[error("malformed response: {0}")]
     Protocol(String),
 
@@ -58,22 +58,6 @@ pub enum TodoistError {
 pub type TodoistResult<T> = std::result::Result<T, TodoistError>;
 
 impl TodoistError {
-    /// Whether this is no answer of Todoist's at all: it was busy (decision
-    /// 270), the connection failed, or a gateway stood in for it. Such a read
-    /// must not pass for "there is none".
-    pub(crate) fn no_answer(&self) -> bool {
-        matches!(
-            self,
-            TodoistError::Busy { .. }
-                | TodoistError::Network(_)
-                | TodoistError::Unreached(_)
-                | TodoistError::Http {
-                    status: 502..=504,
-                    ..
-                }
-        )
-    }
-
     /// This error, met by the `step` of a save after an earlier step landed.
     pub(crate) fn after_landed(self, step: &'static str) -> Self {
         TodoistError::PartlySaved {
@@ -90,12 +74,6 @@ impl From<reqwest::Error> for TodoistError {
         } else {
             TodoistError::Network(err.to_string())
         }
-    }
-}
-
-impl From<url::ParseError> for TodoistError {
-    fn from(err: url::ParseError) -> Self {
-        TodoistError::Config(err.to_string())
     }
 }
 
