@@ -73,7 +73,10 @@ fn a_task_is_read() {
         task.updated_at.to_rfc3339(),
         "2026-05-02T10:00:00.500+00:00"
     );
-    assert_eq!(task.etag.as_deref(), Some("2026-05-02T10:00:00.5Z"));
+    // However Todoist spells it.
+    for same in ["2026-05-02T10:00:00.5Z", "2026-05-02T12:00:00.500000+02:00"] {
+        assert_eq!(read(json!({ "updated_at": same })).etag, task.etag);
+    }
 
     let bare = read(json!({ "priority": 2, "responsible_uid": "" }));
     assert_eq!((bare.description, bare.priority), (None, TaskPriority::Low));
@@ -181,7 +184,7 @@ async fn the_open_tasks_and_those_completed_lately_are_read() {
 
     // Where Todoist does not tell the completed ones, the others are there all the same. One
     // that is busy or broken is no answer.
-    for (status, is_read) in [(403, true), (429, false), (500, false)] {
+    for (status, is_read) in [(403, true), (200, true), (429, false), (500, false)] {
         let mut todoist = Fake::new().await;
         todoist
             .says("GET /tasks", page(json!([row(json!({}))])))
@@ -266,7 +269,7 @@ async fn only_what_changed_is_sent() {
         (&*saved.title, saved.scheduled_date),
         ("Rolls", Some(day("2026-05-22")))
     );
-    // Nobody here knows the version it has now.
+    // Todoist does not know of the save yet, so nobody here knows the version it has now.
     assert_eq!(saved.etag, None);
 
     let (saved, commands) = save(stands, |it| {
@@ -300,6 +303,100 @@ async fn only_what_changed_is_sent() {
         (saved.effort, saved.assignees.len()),
         (TaskEffort::Large, 0)
     );
+}
+
+/// A save answers what Todoist has then, with the version the next save starts from. In progress
+/// is open there.
+#[tokio::test]
+async fn a_save_ends_with_what_todoist_has() {
+    let mut todoist = Fake::new().await;
+    todoist.says("GET /tasks/T1", row(json!({}))).await;
+    let now = json!({ "content": "Rolls", "priority": 4, "updated_at": "V2" });
+    todoist.says("GET /tasks/T1", row(now)).await;
+    todoist.obeys(&[]).await;
+    let mut said = read(json!({}));
+    said.title = "Rolls".into();
+    said.status = TaskStatus::InProgress;
+    let saved = update_in(&todoist.client(), &said, berlin()).await.unwrap();
+    assert_eq!(saved.etag.as_deref(), Some("V2"));
+    assert_eq!(
+        (saved.status, saved.priority),
+        (TaskStatus::InProgress, TaskPriority::High)
+    );
+}
+
+/// Checking off a turn brings the next one, and a turn that somebody checked off already is not
+/// checked off for the next one.
+#[tokio::test]
+async fn a_repeating_task_loses_no_turn() {
+    let on = |date: &str, version: &str| {
+        let due = json!({ "date": date, "is_recurring": true, "string": "every day" });
+        json!({ "due": due, "updated_at": version })
+    };
+    let done = |it: &Value| Task {
+        status: TaskStatus::Completed,
+        ..read(it.clone())
+    };
+    let (first, next) = (on("2026-05-22", "V1"), on("2026-05-23", "V2"));
+    for (stands, expected) in [
+        (vec![&first, &next], vec!["item_close"]),
+        (vec![&next], vec![]),
+    ] {
+        let mut todoist = Fake::new().await;
+        for it in stands {
+            todoist.says("GET /tasks/T1", row(it.clone())).await;
+        }
+        todoist.obeys(&[]).await;
+        let client = todoist.client();
+        let saved = update_in(&client, &done(&first), berlin()).await.unwrap();
+        let kinds: Vec<String> = todoist.commands().into_iter().map(|(it, _)| it).collect();
+        assert_eq!(kinds, expected);
+        assert_eq!(saved.status, TaskStatus::Open, "{expected:?}");
+        assert_eq!(saved.scheduled_date, Some(day("2026-05-23")));
+        assert_eq!(saved.etag.as_deref(), Some("V2"));
+    }
+
+    // Anything else that changed meanwhile is a conflict: an earlier day is no later turn, and
+    // one that does not repeat has none.
+    let once = json!({ "due": { "date": "2026-05-23" }, "updated_at": "V2" });
+    for stands in [on("2026-05-21", "V2"), on("2026-05-22", "V2"), once] {
+        let mut todoist = Fake::new().await;
+        todoist.says("GET /tasks/T1", row(stands)).await;
+        let refused = update_in(&todoist.client(), &done(&first), berlin()).await;
+        assert!(matches!(refused, Err(TodoistError::Outdated)));
+    }
+}
+
+/// How long a task takes may be known without its day, which Aperio does not show.
+#[tokio::test]
+async fn a_length_without_a_date_stays() {
+    for due in [json!(null), json!({ "date": "someday" })] {
+        let stands = json!({ "due": due, "duration": { "amount": 15, "unit": "minute" } });
+        let (_, commands) = save(stands, |it| it.title = "Rolls".into()).await;
+        let expected = json!({ "id": "T1", "content": "Rolls" });
+        assert_eq!(commands, [("item_update".to_owned(), expected)]);
+    }
+}
+
+/// A date in a zone is read on this device's clock. On another one the task says something else,
+/// so what was read there is another version.
+#[tokio::test]
+async fn a_date_of_another_clock_is_another_version() {
+    let zoned = json!({ "date": "2026-05-22T07:30:00Z", "timezone": "Europe/Berlin" });
+    let everywhere = json!({ "date": "2026-05-22T09:30:00" });
+    let new_york = cal_core::device_zone(Some("America/New_York"));
+    for (due, is_same) in [(zoned, false), (everywhere, true)] {
+        let mut todoist = Fake::new().await;
+        todoist
+            .says("GET /tasks/T1", row(json!({ "due": due })))
+            .await;
+        todoist.obeys(&[]).await;
+        let mut said = read(json!({ "due": due }));
+        said.title = "Rolls".into();
+        let saved = update_in(&todoist.client(), &said, new_york).await;
+        assert_eq!(saved.is_ok(), is_same, "{due}");
+        assert_eq!(todoist.commands().len(), usize::from(is_same), "{due}");
+    }
 }
 
 /// A planned block is how long it is, in minutes.
@@ -445,6 +542,7 @@ async fn a_task_is_made_with_all_it_says() {
         ..new_task()
     };
     let key = new.key.clone().unwrap();
+    let again = new.clone();
     let made = create_in(&client, "P1", new, berlin()).await.unwrap();
     let args = json!({
         "project_id": "P1", "section_id": "S1", "content": "Bread",
@@ -463,6 +561,12 @@ async fn a_task_is_made_with_all_it_says() {
         (made.assignees, made.left_out.len()),
         (vec![assignee("u1")], 0)
     );
+    // Sent again after an answer that was lost, the commands are the same ones to Todoist.
+    let called = todoist.uuids();
+    assert!(called[0] == key && called[1] != key, "{called:?}");
+    create_in(&client, "P1", again, berlin()).await.unwrap();
+    assert_eq!(todoist.uuids(), called);
+    todoist.commands();
 
     let below = NewTask {
         parent_id: Some("T0".into()),
@@ -572,7 +676,11 @@ async fn a_refused_command_is_todoists_refusal() {
             }),
             "server-refused: HTTP 403: Full.",
         ),
-        (json!({ "error": "What?" }), "What?"),
+        // It did not understand.
+        (
+            json!({ "error": "Invalid temporary id", "error_code": 15 }),
+            "server-refused: HTTP 400: Invalid temporary id",
+        ),
     ] {
         let mut todoist = Fake::new().await;
         todoist.obeys(&[("item_delete", status.clone())]).await;

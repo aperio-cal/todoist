@@ -33,6 +33,14 @@ impl Command {
         }
     }
 
+    /// This command, behind the one that makes `key`: sent again with that, it is the same one.
+    pub fn after(mut self, key: &str) -> Self {
+        if let Ok(key) = Uuid::parse_str(key) {
+            self.uuid = Uuid::from_u128(!key.as_u128()).to_string();
+        }
+        self
+    }
+
     /// A command that makes something, which the commands behind it and [`Answer::id_of`] call
     /// `key`. Todoist knows it by that too: sent again after an answer that was lost, it makes
     /// nothing twice, and the answer is the first one's.
@@ -113,17 +121,17 @@ pub async fn run_one(client: &TodoistClient, command: Command) -> TodoistResult<
     answer.failure().map_or(Ok(()), Err)
 }
 
-/// The error a command's `status` stands for, as an answer of its own would say it.
+/// The error a command's `status` stands for, as an answer of its own would say it. Without a
+/// status of HTTP's it is a command Todoist did not understand.
 fn refusal(kind: &str, status: &Value) -> TodoistError {
     let code = status["http_code"].as_u64();
     let code = code.and_then(|it| u16::try_from(it).ok());
     let is_missing = status["error_tag"]
         .as_str()
         .is_some_and(|it| it.ends_with("_NOT_FOUND"));
-    let message = match status["error"].as_str() {
-        Some(why) => why.to_owned(),
-        None => format!("{kind} failed: {status}"),
-    };
+    let why = status["error"].as_str().map(str::to_owned);
+    let code = code.or_else(|| why.as_ref().map(|_| 400));
+    let message = why.unwrap_or_else(|| format!("{kind} failed: {status}"));
     match code {
         Some(429) => TodoistError::Busy {
             retry_after: body_wait(status),

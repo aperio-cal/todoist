@@ -23,7 +23,7 @@ const BASE_URL: &str = "https://api.todoist.com/api/v1";
 /// The most rows a page of a list may have.
 const PAGE: &str = "200";
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TodoistClient {
     base_url: String,
     token: String,
@@ -186,8 +186,9 @@ pub(crate) fn body_wait(body: &Value) -> Option<std::time::Duration> {
         .filter(|wait| !wait.is_zero())
 }
 
-/// The JSON of a 2xx answer, or the error another one stands for ([`failure`]). What cannot be
-/// read is not quoted: it may be somebody's, and `/user` names the token.
+/// The JSON of a 2xx answer, or the error another one stands for ([`failure`]). An answer that
+/// cannot be read is not quoted: it may be somebody's, and `/user` names the token. At most the
+/// error names a value of another kind than the one asked for.
 async fn decode_json<T: DeserializeOwned>(response: Response) -> TodoistResult<T> {
     if response.status().is_success() {
         return Ok(serde_json::from_str(&response.text().await?)?);

@@ -18,7 +18,8 @@
 //! Reminders and labels stay with each side.
 //!
 //! A save reads the task first and sends what differs, all with one request
-//! ([`crate::commands`]).
+//! ([`crate::commands`]). Then it reads the task again: what Todoist has now, and the version the
+//! next save starts from.
 
 use std::collections::{HashMap, HashSet};
 
@@ -53,8 +54,7 @@ pub async fn get_tasks(client: &TodoistClient, list_id: &str) -> TodoistResult<V
     let done: HashSet<&str> = completed.iter().map(|it| &*it.id).collect();
     let mut rows: Vec<Row> = open;
     // One that repeats goes on, whatever turn of it is completed.
-    let goes_on = |it: &Row| it.due.as_ref().is_some_and(|due| due.is_recurring);
-    rows.retain(|it| goes_on(it) || !done.contains(&*it.id));
+    rows.retain(|it| it.goes_on() || !done.contains(&*it.id));
     let open: HashSet<String> = rows.iter().map(|it| it.id.clone()).collect();
     rows.extend(completed.into_iter().filter(|it| !open.contains(&it.id)));
     let zone = here();
@@ -81,11 +81,19 @@ async fn completed(client: &TodoistClient, list_id: &str) -> TodoistResult<Vec<R
             rows.iter_mut().for_each(|it| it.checked = true);
             Ok(rows)
         }
-        Err(TodoistError::Http { status, message }) if (400..500).contains(&status) => {
-            warn!(status, %message, "todoist does not tell the completed tasks");
+        Err(err) if is_final(&err) => {
+            warn!(%err, "todoist does not tell the completed tasks");
             Ok(Vec::new())
         }
         Err(err) => Err(err),
+    }
+}
+
+/// Whether asking again brings the same: a refusal, or an answer that does not read.
+fn is_final(err: &TodoistError) -> bool {
+    match err {
+        TodoistError::Http { status, .. } => (400..500).contains(status),
+        err => matches!(err, TodoistError::Protocol(_)),
     }
 }
 
@@ -148,7 +156,7 @@ async fn create_in(
     )];
     if is_done {
         let of = json!({ "id": key });
-        commands.push(Command::new("item_close", of, STATUS_STEP));
+        commands.push(Command::new("item_close", of, STATUS_STEP).after(&key));
     }
     let answer = run(client, &commands).await?;
     let made = answer.id_of(&key);
@@ -156,7 +164,7 @@ async fn create_in(
     let (row, left_out) = match (made, failure) {
         (Some(id), None) => {
             row.complete(is_done);
-            (Row { id, ..row }, Vec::new())
+            (now(client, Row { id, ..row }, None).await, Vec::new())
         }
         // Open, and said to be so: the copy of a moved task stands, and its original may go.
         (Some(id), Some(TodoistError::PartlySaved { cause, .. })) if new.keep_what_landed => {
@@ -182,7 +190,18 @@ pub async fn update_task(client: &TodoistClient, task: &Task) -> TodoistResult<T
 
 async fn update_in(client: &TodoistClient, said: &Task, zone: Zone) -> TodoistResult<Task> {
     let mut row = find(client, said).await?;
-    if said.etag.is_some() && row.updated_at.is_some() && said.etag != row.updated_at {
+    let is_done = said.status == TaskStatus::Completed;
+    let has = version(&row, zone);
+    if said.etag.is_some() && has.is_some() && said.etag != has {
+        // The turn to check off is over already. Laid over the next one, it would take that too.
+        let day = row.due.as_ref().and_then(|it| it.on(zone));
+        let is_past = day.is_some_and(|(day, _)| said.scheduled_date.is_some_and(|it| it < day));
+        if is_done && is_past && row.goes_on() {
+            let mut stands = [task(row, &said.list_id, zone)];
+            name_assignees(client, &said.list_id, &mut stands).await;
+            let [stands] = stands;
+            return Ok(stands);
+        }
         return Err(TodoistError::Outdated);
     }
     let of = |more: Value| {
@@ -193,7 +212,6 @@ async fn update_in(client: &TodoistClient, said: &Task, zone: Zone) -> TodoistRe
         args
     };
     let mut commands = Vec::new();
-    let is_done = said.status == TaskStatus::Completed;
     if row.checked && !is_done {
         commands.push(Command::new("item_uncomplete", of(json!({})), STATUS_STEP));
     }
@@ -207,22 +225,61 @@ async fn update_in(client: &TodoistClient, said: &Task, zone: Zone) -> TodoistRe
     if is_done && !row.checked {
         commands.push(Command::new("item_close", of(json!({})), STATUS_STEP));
     }
-    let is_changed = !commands.is_empty();
-    if is_changed {
+    if !commands.is_empty() {
         if let Some(failure) = run(client, &commands).await?.failure() {
             return Err(failure);
         }
+        row.parent_id = given(&said.parent_id);
+        row.section_id = given(&said.section_id);
+        row.complete(is_done);
+        let before = row.updated_at.take();
+        row = now(client, row, before).await;
     }
-    row.parent_id = given(&said.parent_id);
-    row.section_id = given(&said.section_id);
-    row.complete(is_done);
-    // The version it has now is not among what Todoist answers.
-    row.updated_at = row.updated_at.filter(|_| !is_changed);
-    let assignees = said.assignees.iter().filter(|it| is_named(it)).take(1);
-    Ok(Task {
-        status: said.status,
-        assignees: assignees.cloned().collect(),
-        ..task(row, &said.list_id, zone)
+    let mut saved = task(row, &said.list_id, zone);
+    // In progress and cancelled are open there.
+    if saved.status == TaskStatus::Open && !is_done {
+        saved.status = said.status;
+    }
+    let known = said.assignees.iter().filter(|it| is_named(it));
+    let known: HashMap<&str, &TaskUser> = known.map(|it| (&*it.id, it)).collect();
+    for assignee in &mut saved.assignees {
+        if let Some(known) = known.get(&*assignee.id) {
+            *assignee = (*known).clone();
+        }
+    }
+    Ok(saved)
+}
+
+/// The task as Todoist has it after a save that made it `saved` from the version `before`: one
+/// that repeats is on its next turn. `saved` itself, without a version, where Todoist does not
+/// tell, or does not know of the save yet.
+async fn now(client: &TodoistClient, saved: Row, before: Option<String>) -> Row {
+    // What is completed it does not find by id.
+    if saved.checked && !saved.goes_on() {
+        return saved;
+    }
+    let path = format!("/tasks/{}", in_path(&saved.id));
+    match client.get_json::<Row>(&path, &[]).await {
+        Ok(row) if row.updated_at.is_some() && row.updated_at != before => row,
+        Ok(_) => saved,
+        Err(err) => {
+            warn!(%err, "todoist does not tell a task that was just saved");
+            saved
+        }
+    }
+}
+
+/// The version of a task. Its date is read on this device's clock, so on another one the task
+/// says something else.
+fn version(row: &Row, zone: Zone) -> Option<String> {
+    let said = row.updated_at.as_deref()?;
+    // One instant has several spellings.
+    let at = DateTime::parse_from_rfc3339(said);
+    let at = at.map_or_else(|_| said.to_owned(), |it| it.to_utc().to_rfc3339());
+    let is_instant = row.due.as_ref().is_some_and(Due::is_instant);
+    Some(match is_instant {
+        true => format!("{at} {}", zone.name()),
+        false => at,
     })
 }
 
@@ -286,6 +343,11 @@ struct Row {
 }
 
 impl Row {
+    /// Whether another turn comes after this one.
+    fn goes_on(&self) -> bool {
+        self.due.as_ref().is_some_and(|it| it.is_recurring)
+    }
+
     fn complete(&mut self, is_done: bool) {
         let at = self.completed_at.take().filter(|_| self.checked);
         self.completed_at = is_done.then(|| at.unwrap_or_else(|| Utc::now().to_rfc3339()));
@@ -396,8 +458,8 @@ impl Wanted {
             row.due = self.date.map(|it| due(it, self.time, row.due.take(), zone));
             say("due", row.due.as_ref().map_or(Value::Null, Due::said));
         }
-        // Without a date there is nothing that could last.
-        let is_over = self.date.is_none() && row.duration.is_some();
+        // With its date goes how long it lasts.
+        let is_over = has.date.is_some() && self.date.is_none() && row.duration.is_some();
         if self.minutes != has.minutes || is_over {
             let unit = "minute".to_owned();
             row.duration = self.minutes.map(|amount| Length { amount, unit });
@@ -416,6 +478,11 @@ impl Wanted {
 }
 
 impl Due {
+    /// Whether the date is an instant, shown in `timezone`.
+    fn is_instant(&self) -> bool {
+        self.date.ends_with('Z')
+    }
+
     fn said(&self) -> Value {
         let mut said = json!({ "date": self.date });
         let more = [
@@ -455,7 +522,8 @@ fn due(day: NaiveDate, time: Option<NaiveTime>, old: Option<Due>, zone: Zone) ->
         false => Due::default(),
     };
     let wall = time.map(|time| NaiveDateTime::new(day, time));
-    let old_zone = old.timezone.filter(|_| old.date.ends_with('Z'));
+    let is_instant = old.is_instant();
+    let old_zone = old.timezone.filter(|_| is_instant);
     let in_zone = wall.zip(old_zone).and_then(|(wall, name)| {
         let at = zone.to_utc(wall, WallPolicy::Rfc5545)?;
         Some((at, name))
@@ -473,6 +541,7 @@ fn due(day: NaiveDate, time: Option<NaiveTime>, old: Option<Due>, zone: Zone) ->
 }
 
 fn task(row: Row, list_id: &str, zone: Zone) -> Task {
+    let etag = version(&row, zone);
     let status = match row.checked {
         true => TaskStatus::Completed,
         false => TaskStatus::Open,
@@ -547,7 +616,7 @@ fn task(row: Row, list_id: &str, zone: Zone) -> Task {
         created_at,
         updated_at: moment(&row.updated_at).unwrap_or(created_at),
         completed_at: moment(&row.completed_at),
-        etag: row.updated_at,
+        etag,
         resurface_date,
         moved_from,
         series_id,

@@ -14,6 +14,7 @@ pub const MADE: &str = "made";
 pub struct Fake {
     server: ServerGuard,
     commands: Arc<Mutex<Vec<(String, Value)>>>,
+    uuids: Arc<Mutex<Vec<String>>>,
 }
 
 impl Fake {
@@ -21,6 +22,7 @@ impl Fake {
         Self {
             server: Server::new_async().await,
             commands: Arc::default(),
+            uuids: Arc::default(),
         }
     }
 
@@ -64,7 +66,7 @@ impl Fake {
             .iter()
             .map(|(kind, why)| ((*kind).to_owned(), why.clone()));
         let refused: HashMap<String, Value> = refused.collect();
-        let noted = Arc::clone(&self.commands);
+        let (noted, uuids) = (Arc::clone(&self.commands), Arc::clone(&self.uuids));
         let answer = move |request: &mockito::Request| {
             let form = request.utf8_lossy_body().unwrap().into_owned();
             let form = reqwest::Url::parse(&format!("http://form/?{form}")).unwrap();
@@ -74,6 +76,7 @@ impl Fake {
             for mut it in commands {
                 let kind = it["type"].as_str().unwrap().to_owned();
                 let uuid = it["uuid"].as_str().unwrap();
+                uuids.lock().unwrap().push(uuid.to_owned());
                 status[uuid] = refused.get(&kind).cloned().unwrap_or(json!("ok"));
                 if let (Some(made), "ok") =
                     (it["temp_id"].as_str(), status[uuid].as_str().unwrap_or(""))
@@ -95,6 +98,11 @@ impl Fake {
     /// The commands it got since this was asked last.
     pub fn commands(&self) -> Vec<(String, Value)> {
         std::mem::take(&mut self.commands.lock().unwrap())
+    }
+
+    /// What the commands called themselves since this was asked last.
+    pub fn uuids(&self) -> Vec<String> {
+        std::mem::take(&mut self.uuids.lock().unwrap())
     }
 }
 

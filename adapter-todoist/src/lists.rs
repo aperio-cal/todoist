@@ -161,7 +161,12 @@ pub async fn list_task_list_shares(
     let people = all.collaborators.into_iter().map(|it| (it.id.clone(), it));
     let mut people: HashMap<String, Person> = people.collect();
     let states = all.collaborator_states.into_iter();
-    let shares = states.filter(|it| !it.is_deleted && it.project_id == list_id);
+    // Of one who left, the state stays.
+    let is_there = |it: &Share| {
+        let state = it.state.as_deref().unwrap_or("active");
+        !it.is_deleted && matches!(state, "active" | "invited")
+    };
+    let shares = states.filter(|it| it.project_id == list_id && is_there(it));
     let shares = shares.map(|share| {
         let known = people.remove(&share.user_id);
         let person = known.unwrap_or_else(|| Person::unknown(share.user_id));

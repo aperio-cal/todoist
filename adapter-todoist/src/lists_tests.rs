@@ -164,6 +164,7 @@ async fn a_project_is_shared_by_mail_address() {
         "collaborator_states": [
             share("1", "u1", "active", false), share("1", "u2", "invited", false),
             share("1", "u3", "active", false), share("1", "u4", "active", true),
+            share("1", "u5", "inactive", false), share("1", "u6", "deleted", false),
             share("2", "u2", "active", false)
         ]
     });

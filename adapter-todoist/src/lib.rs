@@ -28,7 +28,6 @@ use cal_core::{
 pub use api::TodoistClient;
 pub use error::{TodoistError, TodoistResult};
 
-#[derive(Debug)]
 pub struct TodoistAdapter {
     client: TodoistClient,
 }
