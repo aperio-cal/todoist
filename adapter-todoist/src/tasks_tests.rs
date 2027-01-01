@@ -144,6 +144,8 @@ fn a_date_is_read_as_it_is_meant_here() {
     }
 }
 
+const COMPLETED: &str = "GET /tasks/completed/by_completion_date?project_id=P1&since=&until=";
+
 /// The completed tasks come from a list of their own. One that repeats is in both lists, once
 /// for every turn of it that is done, and goes on.
 #[tokio::test]
@@ -163,8 +165,7 @@ async fn the_open_tasks_and_those_completed_lately_are_read() {
     todoist
         .says("GET /tasks?project_id=P1", page(open.clone()))
         .await;
-    let path = "GET /tasks/completed/by_completion_date?project_id=P1&since=&until=";
-    todoist.says(path, completed).await;
+    todoist.says(COMPLETED, completed).await;
     let people = json!([{ "id": "u1", "name": "Ada", "email": "ada@example.org" }]);
     todoist
         .says("GET /projects/P1/collaborators", page(people))
@@ -189,7 +190,7 @@ async fn the_open_tasks_and_those_completed_lately_are_read() {
         todoist
             .says("GET /tasks", page(json!([row(json!({}))])))
             .await;
-        todoist.answers(path, status, json!({})).await;
+        todoist.answers(COMPLETED, status, json!({})).await;
         let tasks = get_tasks(&todoist.client(), "P1").await;
         assert_eq!(
             tasks.map(|it| it.len()).ok(),
@@ -337,12 +338,18 @@ async fn a_repeating_task_loses_no_turn() {
         status: TaskStatus::Completed,
         ..read(it.clone())
     };
-    let (first, next) = (on("2026-05-22", "V1"), on("2026-05-23", "V2"));
+    let (early, late) = ("2026-05-22T08:00:00+00:00", "2026-05-22T09:00:00+00:00");
+    let (first, next) = (on("2026-05-22", early), on("2026-05-23", late));
+    let completed = |at: &str| {
+        let turn = row(json!({ "completed_at": at }));
+        json!({ "items": [turn], "next_cursor": null })
+    };
     for (stands, expected) in [
         (vec![&first, &next], vec!["item_close"]),
         (vec![&next], vec![]),
     ] {
         let mut todoist = Fake::new().await;
+        todoist.says(COMPLETED, completed(late)).await;
         for it in stands {
             todoist.says("GET /tasks/T1", row(it.clone())).await;
         }
@@ -353,17 +360,33 @@ async fn a_repeating_task_loses_no_turn() {
         assert_eq!(kinds, expected);
         assert_eq!(saved.status, TaskStatus::Open, "{expected:?}");
         assert_eq!(saved.scheduled_date, Some(day("2026-05-23")));
-        assert_eq!(saved.etag.as_deref(), Some("V2"));
+        assert_eq!(saved.etag.as_deref(), Some(late));
     }
 
-    // Anything else that changed meanwhile is a conflict: an earlier day is no later turn, and
-    // one that does not repeat has none.
-    let once = json!({ "due": { "date": "2026-05-23" }, "updated_at": "V2" });
-    for stands in [on("2026-05-21", "V2"), on("2026-05-22", "V2"), once] {
+    // Anything else that changed meanwhile is a conflict: a turn that was only put off is still to
+    // do, a task that does not repeat has none, and what was to be saved besides did not arrive.
+    let once = json!({ "due": { "date": "2026-05-23" }, "updated_at": late });
+    let as_read = done(&first);
+    let renamed = Task {
+        title: "Rolls".into(),
+        ..as_read.clone()
+    };
+    let moved = Task {
+        section_id: Some("S9".into()),
+        ..as_read.clone()
+    };
+    for (said, stands, at) in [
+        (&as_read, &next, early),
+        (&as_read, &once, late),
+        (&renamed, &next, late),
+        (&moved, &next, late),
+    ] {
         let mut todoist = Fake::new().await;
-        todoist.says("GET /tasks/T1", row(stands)).await;
-        let refused = update_in(&todoist.client(), &done(&first), berlin()).await;
-        assert!(matches!(refused, Err(TodoistError::Outdated)));
+        todoist.says("GET /tasks/T1", row(stands.clone())).await;
+        todoist.says(COMPLETED, completed(at)).await;
+        let refused = update_in(&todoist.client(), said, berlin()).await;
+        assert!(matches!(refused, Err(TodoistError::Outdated)), "{stands}");
+        assert_eq!(todoist.commands().len(), 0);
     }
 }
 

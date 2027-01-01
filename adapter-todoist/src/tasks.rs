@@ -193,16 +193,25 @@ async fn update_in(client: &TodoistClient, said: &Task, zone: Zone) -> TodoistRe
     let is_done = said.status == TaskStatus::Completed;
     let has = version(&row, zone);
     if said.etag.is_some() && has.is_some() && said.etag != has {
-        // The turn to check off is over already. Laid over the next one, it would take that too.
-        let day = row.due.as_ref().and_then(|it| it.on(zone));
-        let is_past = day.is_some_and(|(day, _)| said.scheduled_date.is_some_and(|it| it < day));
-        if is_done && is_past && row.goes_on() {
-            let mut stands = [task(row, &said.list_id, zone)];
-            name_assignees(client, &said.list_id, &mut stands).await;
-            let [stands] = stands;
-            return Ok(stands);
+        // The turn to check off may be over already. Laid over the next one, it would take that
+        // too.
+        if !(is_done && turn_is_over(client, said, &row).await?) {
+            return Err(TodoistError::Outdated);
         }
-        return Err(TodoistError::Outdated);
+        let in_way = way(&row, said).is_some();
+        let stands = task(row, &said.list_id, zone);
+        let undated = |it: &Task| Wanted {
+            date: None,
+            ..Wanted::of(it)
+        };
+        // What else was to be saved did not arrive.
+        if in_way || undated(said) != undated(&stands) {
+            return Err(TodoistError::Outdated);
+        }
+        let mut stands = [stands];
+        name_assignees(client, &said.list_id, &mut stands).await;
+        let [stands] = stands;
+        return Ok(stands);
     }
     let of = |more: Value| {
         let mut args = json!({ "id": said.id });
@@ -250,6 +259,26 @@ async fn update_in(client: &TodoistClient, said: &Task, zone: Zone) -> TodoistRe
     Ok(saved)
 }
 
+/// Whether the turn `said` shows of a repeating task was completed since it was read. A later day
+/// alone does not tell: it may have been put off.
+async fn turn_is_over(client: &TodoistClient, said: &Task, row: &Row) -> TodoistResult<bool> {
+    let read_at = said.etag.as_deref().and_then(|it| it.split(' ').next());
+    let Some(read_at) = read_at.and_then(instant).filter(|_| row.goes_on()) else {
+        return Ok(false);
+    };
+    let completed = completed(client, &said.list_id).await?;
+    let mut turns = completed.iter().filter(|it| it.id == said.id);
+    Ok(turns.any(|it| {
+        let at = it.completed_at.as_deref().and_then(instant);
+        at.is_some_and(|at| at > read_at)
+    }))
+}
+
+fn instant(said: &str) -> Option<DateTime<Utc>> {
+    let at = DateTime::parse_from_rfc3339(said).ok()?;
+    Some(at.to_utc())
+}
+
 /// The task as Todoist has it after a save that made it `saved` from the version `before`: one
 /// that repeats is on its next turn. `saved` itself, without a version, where Todoist does not
 /// tell, or does not know of the save yet.
@@ -274,8 +303,7 @@ async fn now(client: &TodoistClient, saved: Row, before: Option<String>) -> Row 
 fn version(row: &Row, zone: Zone) -> Option<String> {
     let said = row.updated_at.as_deref()?;
     // One instant has several spellings.
-    let at = DateTime::parse_from_rfc3339(said);
-    let at = at.map_or_else(|_| said.to_owned(), |it| it.to_utc().to_rfc3339());
+    let at = instant(said).map_or_else(|| said.to_owned(), |it| it.to_rfc3339());
     let is_instant = row.due.as_ref().is_some_and(Due::is_instant);
     Some(match is_instant {
         true => format!("{at} {}", zone.name()),
