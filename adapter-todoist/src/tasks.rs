@@ -25,7 +25,7 @@ use std::collections::{HashMap, HashSet};
 
 use cal_core::{
     LeftOut, NewTask, Task, TaskPart, TaskPriority, TaskRecurrence, TaskStatus, TaskUser,
-    WallPolicy, Zone, PARENT_STEP, SECTION_STEP, STATUS_STEP,
+    UnreadRepeat, WallPolicy, Zone, PARENT_STEP, SECTION_STEP, STATUS_STEP,
 };
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use ical_mapping::zone_definitions::device_zone;
@@ -607,6 +607,16 @@ fn task(row: Row, list_id: &str, zone: Zone) -> Task {
             &mut moved_from,
         );
     }
+    // Todoist's rules are sentences ("every second Monday"): said as they stand there, and
+    // never written.
+    let due = row
+        .due
+        .as_ref()
+        .filter(|it| it.is_recurring && recurrence.is_none());
+    let unread_repeat = due.map(|it| match given(&it.string) {
+        Some(text) => UnreadRepeat::Said { text },
+        None => UnreadRepeat::Unsaid,
+    });
     let assignee = given(&row.responsible_uid).map(|id| TaskUser {
         name: id.clone(),
         id,
@@ -617,6 +627,7 @@ fn task(row: Row, list_id: &str, zone: Zone) -> Task {
         pending: None,
         was: None,
         original_left_in: None,
+        unread_repeat,
         id: row.id,
         list_id: list_id.to_owned(),
         title: row.content,

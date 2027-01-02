@@ -182,6 +182,13 @@ async fn the_open_tasks_and_those_completed_lately_are_read() {
     ];
     assert_eq!(read.collect::<Vec<_>>(), expected);
     assert_eq!(tasks[0].assignees[0].name, "Ada");
+    // A rule is told in Todoist's own words.
+    let said = |text: &str| Some(UnreadRepeat::Said { text: text.into() });
+    let repeats = tasks.iter().map(|it| it.unread_repeat.clone());
+    assert_eq!(
+        repeats.collect::<Vec<_>>(),
+        [None, said("every day"), None, None]
+    );
 
     // Where Todoist does not tell the completed ones, the others are there all the same. One
     // that is busy or broken is no answer.
